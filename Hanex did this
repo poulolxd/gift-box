@@ -1,0 +1,1864 @@
+-- Christmas Gift Box Fast Attack + Auto Go
+-- GUI arrastrable con toggle: va a la caja mas cercana de
+-- workspace.ChristmasGiftBoxes, le pega con fast attack mientras se
+-- acerca (al entrar en rango), al romperse mata a los NPC que salgan
+-- de la caja y luego sigue con la siguiente.
+-- El hit de la caja es el de la captura de Cobalt: RegisterHit con el
+-- RibbonLid de cada caja (GiftBox.RibbonLid), precedido de
+-- RegisterAttack como en el fast attack de hanexitos. A los NPC les
+-- pega con el formato del fast attack de mobs de hanexitos:
+-- RegisterHit(head, {{modelo, root}}).
+-- Si las cajas no reciben dano, prueba USE_REGISTER_ATTACK = false
+-- para disparar solo el RegisterHit tal cual salio en la captura.
+-- En la GUI eliges que arma/espada auto-equipar (se re-equipa sola
+-- si se desequipa o al respawnear) y si activa el haki de armadura
+-- (Buso) automaticamente mientras el auto esta prendido. El boton
+-- "-" minimiza la GUI a la barra y "+" la vuelve a abrir.
+-- El viaje de caja en caja es directo en linea recta, con noclip
+-- mientras se mueve para atravesar paredes y terreno. Tambien
+-- activa solo la V3 y la V4 de tu raza (toggles en la GUI).
+
+local TWEEN_SPEED = 300 -- studs/s al ir de caja en caja
+local HIT_RANGE = 100 -- empieza a pegar a esta distancia de la caja
+local HIT_DELAY = 0.05 -- cada cuanto pega (como el fast attack)
+local HIT_TIMEOUT = 6 -- si una caja no se rompe en estos segundos, la salta
+local SKIP_TIME = 30 -- segundos antes de reintentar una caja saltada
+local STAND_OFFSET_Y = 4 -- altura sobre el RibbonLid al llegar
+local USE_REGISTER_ATTACK = true
+
+-- NPC que salen de las cajas: SOLO mata a los de esta lista
+-- (agrega aqui los nombres que falten). Ningun otro NPC, aunque
+-- aparezca junto a la caja.
+local NPC_NAMES = { "Raid Elf", "Snowman", "Stone", "Sweet Thief" }
+local NPC_SEARCH_RADIUS = 40 -- radio para buscar NPC de la caja / cercanos
+local NPC_SPAWN_WAIT = 0.3 -- segundos esperando a que salgan tras romper
+local NPC_TIMEOUT = 30 -- sin matar ninguno en este tiempo, los salta
+local NPC_HOVER_Y = 12 -- altura sobre el NPC al pegarle
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+local Net = ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Net")
+local RegisterAttack = Net:WaitForChild("RE/RegisterAttack")
+local RegisterHit = Net:WaitForChild("RE/RegisterHit")
+
+-- Fast Attack Mode 2 de hanexitos (cuentas flaggeadas): ademas del
+-- RegisterHit normal, el hit va por el canal encriptado: un
+-- RemoteEvent con atributo Id escondido en Util/Common/Remotes/
+-- Assets/FX, nombre "RE/RegisterHit" cifrado segun el timestamp y
+-- el Id cifrado con el seed del servidor.
+local RemoteSeed = Net:FindFirstChild("seed")
+local EncryptedState = { FoundRemote = nil, FoundRemoteId = nil }
+
+task.spawn(function()
+	local folders = {
+		ReplicatedStorage:FindFirstChild("Util"),
+		ReplicatedStorage:FindFirstChild("Common"),
+		ReplicatedStorage:FindFirstChild("Remotes"),
+		ReplicatedStorage:FindFirstChild("Assets"),
+		ReplicatedStorage:FindFirstChild("FX"),
+	}
+
+	local function checkChild(child)
+		if child:IsA("RemoteEvent") and child:GetAttribute("Id") then
+			EncryptedState.FoundRemoteId = child:GetAttribute("Id")
+			EncryptedState.FoundRemote = child
+		end
+	end
+
+	for _, folder in ipairs(folders) do
+		if folder then
+			for _, child in ipairs(folder:GetChildren()) do
+				checkChild(child)
+			end
+			folder.ChildAdded:Connect(checkChild)
+		end
+	end
+end)
+
+local EncryptedHitNames = {}
+for ts = 1, 10 do
+	EncryptedHitNames[ts] = string.gsub("RE/RegisterHit", ".", function(c)
+		return string.char(bit32.bxor(string.byte(c), ts))
+	end)
+end
+
+-- Manda los mismos argumentos del RegisterHit por el canal Mode 2.
+-- Va en hilo aparte: pedir el seed al servidor tarda y si se hace
+-- en el hilo del viaje, el movimiento se congela a tirones.
+local function fireEncryptedHit(...)
+	if not (EncryptedState.FoundRemote and EncryptedState.FoundRemoteId) then
+		return
+	end
+	local args = { ... }
+	task.spawn(function()
+		pcall(function()
+			local seedValue = RemoteSeed and RemoteSeed:InvokeServer() or 1
+			local encryptedId = bit32.bxor(EncryptedState.FoundRemoteId + 909090, seedValue * 2)
+			local timestamp = math.floor(workspace:GetServerTimeNow() / 10 % 10) + 1
+			EncryptedState.FoundRemote:FireServer(
+				EncryptedHitNames[timestamp],
+				encryptedId,
+				table.unpack(args)
+			)
+		end)
+	end)
+end
+
+-- Token de generacion compartido: al re-ejecutar, la copia anterior
+-- deja de moverse y de pegar (destruir su GUI sola no detiene su loop)
+local Env = (getgenv and getgenv()) or _G
+Env.__GiftBoxFastAttackGen = (Env.__GiftBoxFastAttackGen or 0) + 1
+local MyGen = Env.__GiftBoxFastAttackGen
+
+-- Si la copia anterior dejo el noclip puesto, se lo quitamos
+if Env.__GiftBoxNoclipStop then
+	pcall(Env.__GiftBoxNoclipStop)
+end
+
+local function getCharacter()
+	local character = LocalPlayer.Character
+	if not character then
+		return nil, nil, nil
+	end
+	local root = character:FindFirstChild("HumanoidRootPart")
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	if not root or not humanoid or humanoid.Health <= 0 then
+		return character, nil, humanoid
+	end
+	return character, root, humanoid
+end
+
+local function hasWeapon(character)
+	return character:FindFirstChildOfClass("Tool") ~= nil
+		or character:FindFirstChild("EquippedWeapon") ~= nil
+end
+
+-- El RibbonLid de una caja, por nombre (no por indice como en la captura)
+local function findLid(entry)
+	local giftBox = entry:FindFirstChild("GiftBox")
+	local lid = giftBox and giftBox:FindFirstChild("RibbonLid")
+	if not lid then
+		lid = entry:FindFirstChild("RibbonLid", true)
+	end
+	if lid and lid:IsA("BasePart") then
+		return lid
+	end
+	if entry:IsA("BasePart") then
+		return entry
+	end
+	return nil
+end
+
+local function isBoxAlive(entry, lid)
+	if not entry.Parent or not lid.Parent then
+		return false
+	end
+	if not lid:IsDescendantOf(workspace) then
+		return false
+	end
+	local humanoid = entry:FindFirstChildOfClass("Humanoid")
+	if humanoid and humanoid.Health <= 0 then
+		return false
+	end
+	for _, name in ipairs({ "Health", "HP" }) do
+		local value = entry:GetAttribute(name)
+		if type(value) == "number" and value <= 0 then
+			return false
+		end
+	end
+	return true
+end
+
+local skippedUntil = {} -- entry -> os.clock() en que se puede reintentar
+local npcSkippedUntil = {} -- modelo NPC -> os.clock() en que se puede reintentar
+
+local npcNameSet = {}
+for _, name in ipairs(NPC_NAMES) do
+	npcNameSet[name] = true
+end
+
+-- Devuelve: lista de {entry, lid, dist} ordenada de mas cercana a mas
+-- lejana, si la carpeta ChristmasGiftBoxes existe y cuantos hijos
+-- tiene la carpeta en total (para diagnosticar si hay cajas que no
+-- se reconocen)
+local function collectBoxes(myPos)
+	local folder = workspace:FindFirstChild("ChristmasGiftBoxes")
+	if not folder then
+		return {}, false, 0
+	end
+
+	local children = folder:GetChildren()
+	local boxes = {}
+	for _, entry in ipairs(children) do
+		local retryAt = skippedUntil[entry]
+		if not retryAt or os.clock() >= retryAt then
+			local lid = findLid(entry)
+			if lid and isBoxAlive(entry, lid) then
+				table.insert(boxes, {
+					entry = entry,
+					lid = lid,
+					dist = (lid.Position - myPos).Magnitude,
+				})
+			end
+		end
+	end
+
+	table.sort(boxes, function(a, b)
+		return a.dist < b.dist
+	end)
+	return boxes, true, #children
+end
+
+local function isNpcAlive(model)
+	if not model.Parent then
+		return false
+	end
+	local humanoid = model:FindFirstChildOfClass("Humanoid")
+	if not humanoid or humanoid.Health <= 0 then
+		return false
+	end
+	return model:FindFirstChild("HumanoidRootPart") ~= nil
+end
+
+-- NPC vivos cerca de centerPos que hay que matar: SOLO los de la
+-- lista de nombres, ningun otro.
+-- Devuelve lista de {model, root, dist} de mas cercano a mas lejano.
+local function collectNpcs(centerPos, radius)
+	local folder = workspace:FindFirstChild("Enemies")
+	if not folder then
+		return {}
+	end
+
+	local npcs = {}
+	for _, model in ipairs(folder:GetChildren()) do
+		if model ~= LocalPlayer.Character and npcNameSet[model.Name] and isNpcAlive(model) then
+			local retryAt = npcSkippedUntil[model]
+			if not retryAt or os.clock() >= retryAt then
+				local root = model:FindFirstChild("HumanoidRootPart")
+				local dist = (root.Position - centerPos).Magnitude
+				if dist <= radius then
+					table.insert(npcs, { model = model, root = root, dist = dist })
+				end
+			end
+		end
+	end
+
+	table.sort(npcs, function(a, b)
+		return a.dist < b.dist
+	end)
+	return npcs
+end
+
+-- Arma elegida y haki: se recuerdan entre re-ejecuciones en la sesion
+local selectedWeaponName = Env.__GiftBoxWeapon -- nil = manual, no auto-equipa
+local hakiEnabled = Env.__GiftBoxHaki ~= false -- prendido por defecto
+local v3Enabled = Env.__GiftBoxV3 ~= false -- prendido por defecto
+local v4Enabled = Env.__GiftBoxV4 ~= false -- prendido por defecto
+local storageEnabled = Env.__GiftBoxStorage == true -- apagado por defecto
+local minimized = false
+local weaponListOpen = false
+
+-- Si ya habia una copia abierta, se cierra para no apilar GUIs
+local old = PlayerGui:FindFirstChild("GiftBoxFastAttackGui")
+if old then
+	old:Destroy()
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "GiftBoxFastAttackGui"
+gui.ResetOnSpawn = false
+gui.DisplayOrder = 10
+gui.Parent = PlayerGui
+
+local main = Instance.new("Frame")
+main.Name = "Main"
+main.Size = UDim2.new(0, 340, 0, 474)
+main.Position = UDim2.new(0.5, -170, 0.5, -237)
+main.BackgroundColor3 = Color3.fromRGB(25, 25, 32)
+main.BorderSizePixel = 0
+main.Parent = gui
+
+local mainCorner = Instance.new("UICorner")
+mainCorner.CornerRadius = UDim.new(0, 10)
+mainCorner.Parent = main
+
+local mainStroke = Instance.new("UIStroke")
+mainStroke.Color = Color3.fromRGB(70, 70, 90)
+mainStroke.Thickness = 1
+mainStroke.Parent = main
+
+-- Barra superior (de aqui se arrastra)
+local titleBar = Instance.new("Frame")
+titleBar.Name = "TitleBar"
+titleBar.Size = UDim2.new(1, 0, 0, 44)
+titleBar.BackgroundColor3 = Color3.fromRGB(35, 35, 45)
+titleBar.BorderSizePixel = 0
+titleBar.Parent = main
+
+local titleCorner = Instance.new("UICorner")
+titleCorner.CornerRadius = UDim.new(0, 10)
+titleCorner.Parent = titleBar
+
+-- Tapa las esquinas redondeadas de abajo de la barra
+local titleFix = Instance.new("Frame")
+titleFix.Size = UDim2.new(1, 0, 0, 10)
+titleFix.Position = UDim2.new(0, 0, 1, -10)
+titleFix.BackgroundColor3 = titleBar.BackgroundColor3
+titleFix.BorderSizePixel = 0
+titleFix.Parent = titleBar
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -84, 1, 0)
+title.Position = UDim2.new(0, 14, 0, 0)
+title.BackgroundTransparency = 1
+title.Text = "Gift Box Fast Attack"
+title.TextColor3 = Color3.fromRGB(255, 255, 255)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 18
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Parent = titleBar
+
+local closeButton = Instance.new("TextButton")
+closeButton.Name = "Close"
+closeButton.Size = UDim2.new(0, 30, 0, 30)
+closeButton.Position = UDim2.new(1, -37, 0, 7)
+closeButton.BackgroundColor3 = Color3.fromRGB(200, 60, 60)
+closeButton.BorderSizePixel = 0
+closeButton.Text = "X"
+closeButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+closeButton.Font = Enum.Font.GothamBold
+closeButton.TextSize = 14
+closeButton.AutoButtonColor = true
+closeButton.Parent = titleBar
+
+local closeCorner = Instance.new("UICorner")
+closeCorner.CornerRadius = UDim.new(0, 7)
+closeCorner.Parent = closeButton
+
+-- Boton para cerrar/abrir la GUI (minimiza a la barra superior)
+local minimizeButton = Instance.new("TextButton")
+minimizeButton.Name = "Minimize"
+minimizeButton.Size = UDim2.new(0, 30, 0, 30)
+minimizeButton.Position = UDim2.new(1, -73, 0, 7)
+minimizeButton.BackgroundColor3 = Color3.fromRGB(70, 70, 90)
+minimizeButton.BorderSizePixel = 0
+minimizeButton.Text = "-"
+minimizeButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+minimizeButton.Font = Enum.Font.GothamBold
+minimizeButton.TextSize = 16
+minimizeButton.AutoButtonColor = true
+minimizeButton.Parent = titleBar
+
+local minimizeCorner = Instance.new("UICorner")
+minimizeCorner.CornerRadius = UDim.new(0, 7)
+minimizeCorner.Parent = minimizeButton
+
+-- Toggle
+local toggleButton = Instance.new("TextButton")
+toggleButton.Name = "Toggle"
+toggleButton.Size = UDim2.new(1, -28, 0, 52)
+toggleButton.Position = UDim2.new(0, 14, 0, 56)
+toggleButton.BackgroundColor3 = Color3.fromRGB(90, 90, 105)
+toggleButton.BorderSizePixel = 0
+toggleButton.Text = "Auto Gift Boxes: OFF"
+toggleButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+toggleButton.Font = Enum.Font.GothamBold
+toggleButton.TextSize = 18
+toggleButton.AutoButtonColor = true
+toggleButton.Parent = main
+
+local toggleCorner = Instance.new("UICorner")
+toggleCorner.CornerRadius = UDim.new(0, 8)
+toggleCorner.Parent = toggleButton
+
+-- Selector de arma/espada a auto-equipar
+local weaponLabel = Instance.new("TextLabel")
+weaponLabel.Size = UDim2.new(1, -28, 0, 20)
+weaponLabel.Position = UDim2.new(0, 14, 0, 118)
+weaponLabel.BackgroundTransparency = 1
+weaponLabel.Text = "Melee / espada a auto-equipar:"
+weaponLabel.TextColor3 = Color3.fromRGB(170, 170, 185)
+weaponLabel.Font = Enum.Font.Gotham
+weaponLabel.TextSize = 14
+weaponLabel.TextXAlignment = Enum.TextXAlignment.Left
+weaponLabel.Parent = main
+
+local weaponButton = Instance.new("TextButton")
+weaponButton.Name = "WeaponSelector"
+weaponButton.Size = UDim2.new(1, -28, 0, 44)
+weaponButton.Position = UDim2.new(0, 14, 0, 140)
+weaponButton.BackgroundColor3 = Color3.fromRGB(45, 45, 60)
+weaponButton.BorderSizePixel = 0
+weaponButton.Text = "Elegir: Ninguna (manual)"
+weaponButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+weaponButton.Font = Enum.Font.GothamBold
+weaponButton.TextSize = 16
+weaponButton.AutoButtonColor = true
+weaponButton.Parent = main
+
+local weaponCorner = Instance.new("UICorner")
+weaponCorner.CornerRadius = UDim.new(0, 8)
+weaponCorner.Parent = weaponButton
+
+-- Lista desplegable con las armas de la mochila (se llena al abrirla)
+local weaponList = Instance.new("ScrollingFrame")
+weaponList.Name = "WeaponList"
+weaponList.Size = UDim2.new(1, -28, 0, 150)
+weaponList.Position = UDim2.new(0, 14, 0, 186)
+weaponList.BackgroundColor3 = Color3.fromRGB(32, 32, 42)
+weaponList.BorderSizePixel = 0
+weaponList.ScrollBarThickness = 6
+weaponList.AutomaticCanvasSize = Enum.AutomaticSize.Y
+weaponList.CanvasSize = UDim2.new(0, 0, 0, 0)
+weaponList.Visible = false
+weaponList.ZIndex = 10
+weaponList.Parent = main
+
+local weaponListCorner = Instance.new("UICorner")
+weaponListCorner.CornerRadius = UDim.new(0, 8)
+weaponListCorner.Parent = weaponList
+
+local weaponListLayout = Instance.new("UIListLayout")
+weaponListLayout.Padding = UDim.new(0, 4)
+weaponListLayout.Parent = weaponList
+
+local weaponListPadding = Instance.new("UIPadding")
+weaponListPadding.PaddingTop = UDim.new(0, 4)
+weaponListPadding.PaddingBottom = UDim.new(0, 4)
+weaponListPadding.PaddingLeft = UDim.new(0, 4)
+weaponListPadding.PaddingRight = UDim.new(0, 4)
+weaponListPadding.Parent = weaponList
+
+-- Toggle de haki de armadura (Buso)
+local hakiButton = Instance.new("TextButton")
+hakiButton.Name = "HakiToggle"
+hakiButton.Size = UDim2.new(1, -28, 0, 44)
+hakiButton.Position = UDim2.new(0, 14, 0, 194)
+hakiButton.BackgroundColor3 = Color3.fromRGB(90, 90, 105)
+hakiButton.BorderSizePixel = 0
+hakiButton.Text = "Haki de armadura: OFF"
+hakiButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+hakiButton.Font = Enum.Font.GothamBold
+hakiButton.TextSize = 16
+hakiButton.AutoButtonColor = true
+hakiButton.Parent = main
+
+local hakiCorner = Instance.new("UICorner")
+hakiCorner.CornerRadius = UDim.new(0, 8)
+hakiCorner.Parent = hakiButton
+
+-- Toggles de auto V3 y auto V4 de la raza
+local v3Button = Instance.new("TextButton")
+v3Button.Name = "V3Toggle"
+v3Button.Size = UDim2.new(0.5, -20, 0, 44)
+v3Button.Position = UDim2.new(0, 14, 0, 248)
+v3Button.BackgroundColor3 = Color3.fromRGB(90, 90, 105)
+v3Button.BorderSizePixel = 0
+v3Button.Text = "Auto V3: OFF"
+v3Button.TextColor3 = Color3.fromRGB(255, 255, 255)
+v3Button.Font = Enum.Font.GothamBold
+v3Button.TextSize = 16
+v3Button.AutoButtonColor = true
+v3Button.Parent = main
+
+local v3Corner = Instance.new("UICorner")
+v3Corner.CornerRadius = UDim.new(0, 8)
+v3Corner.Parent = v3Button
+
+local v4Button = Instance.new("TextButton")
+v4Button.Name = "V4Toggle"
+v4Button.Size = UDim2.new(0.5, -20, 0, 44)
+v4Button.Position = UDim2.new(0.5, 6, 0, 248)
+v4Button.BackgroundColor3 = Color3.fromRGB(90, 90, 105)
+v4Button.BorderSizePixel = 0
+v4Button.Text = "Auto V4: OFF"
+v4Button.TextColor3 = Color3.fromRGB(255, 255, 255)
+v4Button.Font = Enum.Font.GothamBold
+v4Button.TextSize = 16
+v4Button.AutoButtonColor = true
+v4Button.Parent = main
+
+local v4Corner = Instance.new("UICorner")
+v4Corner.CornerRadius = UDim.new(0, 8)
+v4Corner.Parent = v4Button
+
+-- Toggle de auto storage de frutas fisicas
+local storageButton = Instance.new("TextButton")
+storageButton.Name = "StorageToggle"
+storageButton.Size = UDim2.new(1, -28, 0, 44)
+storageButton.Position = UDim2.new(0, 14, 0, 302)
+storageButton.BackgroundColor3 = Color3.fromRGB(90, 90, 105)
+storageButton.BorderSizePixel = 0
+storageButton.Text = "Auto Storage: OFF"
+storageButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+storageButton.Font = Enum.Font.GothamBold
+storageButton.TextSize = 16
+storageButton.AutoButtonColor = true
+storageButton.Parent = main
+
+local storageCorner = Instance.new("UICorner")
+storageCorner.CornerRadius = UDim.new(0, 8)
+storageCorner.Parent = storageButton
+
+-- Toggle de auto gacha (Winter26Gacha)
+local gachaButton = Instance.new("TextButton")
+gachaButton.Name = "GachaToggle"
+gachaButton.Size = UDim2.new(1, -28, 0, 44)
+gachaButton.Position = UDim2.new(0, 14, 0, 356)
+gachaButton.BackgroundColor3 = Color3.fromRGB(90, 90, 105)
+gachaButton.BorderSizePixel = 0
+gachaButton.Text = "Auto Gacha: OFF"
+gachaButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+gachaButton.Font = Enum.Font.GothamBold
+gachaButton.TextSize = 13
+gachaButton.TextWrapped = true
+gachaButton.AutoButtonColor = true
+gachaButton.Parent = main
+
+local gachaCorner = Instance.new("UICorner")
+gachaCorner.CornerRadius = UDim.new(0, 8)
+gachaCorner.Parent = gachaButton
+
+local status = Instance.new("TextLabel")
+status.Size = UDim2.new(1, -28, 0, 56)
+status.Position = UDim2.new(0, 14, 0, 410)
+status.BackgroundTransparency = 1
+status.Text = "Cajas: -\nRotas: 0 | NPCs: 0 | Hits: 0"
+status.TextColor3 = Color3.fromRGB(170, 170, 185)
+status.Font = Enum.Font.Gotham
+status.TextSize = 15
+status.TextYAlignment = Enum.TextYAlignment.Top
+status.Parent = main
+
+-- Arrastre (mouse y touch)
+local dragging = false
+local dragInput = nil
+local dragStart = nil
+local startPos = nil
+
+titleBar.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = true
+		dragStart = input.Position
+		startPos = main.Position
+
+		input.Changed:Connect(function()
+			if input.UserInputState == Enum.UserInputState.End then
+				dragging = false
+			end
+		end)
+	end
+end)
+
+titleBar.InputChanged:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseMovement
+		or input.UserInputType == Enum.UserInputType.Touch then
+		dragInput = input
+	end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+	if dragging and input == dragInput then
+		local delta = input.Position - dragStart
+		main.Position = UDim2.new(
+			startPos.X.Scale,
+			startPos.X.Offset + delta.X,
+			startPos.Y.Scale,
+			startPos.Y.Offset + delta.Y
+		)
+	end
+end)
+
+-- Minimizar / abrir la GUI
+local function setMinimized(value)
+	minimized = value
+	weaponListOpen = false
+	weaponList.Visible = false
+	toggleButton.Visible = not minimized
+	weaponLabel.Visible = not minimized
+	weaponButton.Visible = not minimized
+	hakiButton.Visible = not minimized
+	v3Button.Visible = not minimized
+	v4Button.Visible = not minimized
+	storageButton.Visible = not minimized
+	gachaButton.Visible = not minimized
+	status.Visible = not minimized
+	if minimized then
+		main.Size = UDim2.new(0, 340, 0, 44)
+		minimizeButton.Text = "+"
+	else
+		main.Size = UDim2.new(0, 340, 0, 474)
+		minimizeButton.Text = "-"
+	end
+end
+
+minimizeButton.MouseButton1Click:Connect(function()
+	setMinimized(not minimized)
+end)
+
+-- Selector de arma: lista las tools de la mochila y la equipada
+local function refreshWeaponButton()
+	if selectedWeaponName then
+		weaponButton.Text = "Elegir: " .. selectedWeaponName
+	else
+		weaponButton.Text = "Elegir: Ninguna (manual)"
+	end
+end
+
+-- Solo melee y espada, estricto: entra unicamente la tool cuyo
+-- ToolTip la marca como Sword/Melee (o Espada/Cuerpo a cuerpo si
+-- el cliente esta en espanol). Todo lo demas queda fuera: fruta,
+-- gun, Awakening/despertar, invocar bestia y cualquier tool
+-- especial, aunque su ToolTip sea desconocido.
+local function weaponKind(tool)
+	local name = string.lower(tool.Name)
+	for _, blocked in ipairs({ "awakening", "despertar", "invocar", "summon", "bestia" }) do
+		if string.find(name, blocked, 1, true) then
+			return nil
+		end
+	end
+	local tip = string.lower(tostring(tool.ToolTip or ""))
+	if string.find(tip, "sword", 1, true) or string.find(tip, "espada", 1, true) then
+		return "Espada"
+	end
+	if string.find(tip, "melee", 1, true) or string.find(tip, "cuerpo", 1, true) then
+		return "Melee"
+	end
+	return nil
+end
+
+local function getWeapons()
+	local weapons = {}
+	local seen = {}
+	local function scan(container)
+		if not container then
+			return
+		end
+		for _, item in ipairs(container:GetChildren()) do
+			if item:IsA("Tool") and not seen[item.Name] then
+				local kind = weaponKind(item)
+				if kind then
+					seen[item.Name] = true
+					table.insert(weapons, {
+						name = item.Name,
+						label = item.Name .. " (" .. kind .. ")",
+					})
+				end
+			end
+		end
+	end
+	scan(LocalPlayer.Character)
+	scan(LocalPlayer:FindFirstChild("Backpack"))
+	table.sort(weapons, function(a, b)
+		return a.name < b.name
+	end)
+	return weapons
+end
+
+-- Si la eleccion recordada no es espada/melee, se limpia de una
+if selectedWeaponName then
+	local weapons = getWeapons()
+	if #weapons > 0 then
+		local stillValid = false
+		for _, weapon in ipairs(weapons) do
+			if weapon.name == selectedWeaponName then
+				stillValid = true
+				break
+			end
+		end
+		if not stillValid then
+			selectedWeaponName = nil
+			Env.__GiftBoxWeapon = nil
+			refreshWeaponButton()
+		end
+	end
+end
+
+local function rebuildWeaponList()
+	for _, child in ipairs(weaponList:GetChildren()) do
+		if child:IsA("TextButton") then
+			child:Destroy()
+		end
+	end
+
+	local function addOption(name, label)
+		local option = Instance.new("TextButton")
+		option.Size = UDim2.new(1, -8, 0, 36)
+		option.BackgroundColor3 = (name == selectedWeaponName)
+			and Color3.fromRGB(60, 180, 90)
+			or Color3.fromRGB(55, 55, 72)
+		option.BorderSizePixel = 0
+		option.Text = label
+		option.TextColor3 = Color3.fromRGB(255, 255, 255)
+		option.Font = Enum.Font.GothamBold
+		option.TextSize = 15
+		option.AutoButtonColor = true
+		option.ZIndex = 11
+		option.Parent = weaponList
+
+		local optionCorner = Instance.new("UICorner")
+		optionCorner.CornerRadius = UDim.new(0, 6)
+		optionCorner.Parent = option
+
+		option.MouseButton1Click:Connect(function()
+			selectedWeaponName = name
+			Env.__GiftBoxWeapon = name
+			weaponListOpen = false
+			weaponList.Visible = false
+			refreshWeaponButton()
+		end)
+	end
+
+	local weapons = getWeapons()
+
+	-- Si la eleccion recordada era fruta/gun, se limpia
+	if selectedWeaponName and #weapons > 0 then
+		local stillValid = false
+		for _, weapon in ipairs(weapons) do
+			if weapon.name == selectedWeaponName then
+				stillValid = true
+				break
+			end
+		end
+		if not stillValid then
+			selectedWeaponName = nil
+			Env.__GiftBoxWeapon = nil
+			refreshWeaponButton()
+		end
+	end
+
+	addOption(nil, "Ninguna (manual)")
+	for _, weapon in ipairs(weapons) do
+		addOption(weapon.name, weapon.label)
+	end
+end
+
+weaponButton.MouseButton1Click:Connect(function()
+	weaponListOpen = not weaponListOpen
+	if weaponListOpen then
+		rebuildWeaponList()
+	end
+	weaponList.Visible = weaponListOpen
+end)
+
+refreshWeaponButton()
+
+-- Toggle de haki de armadura
+local function refreshHakiButton()
+	if hakiEnabled then
+		hakiButton.Text = "Haki de armadura: ON"
+		hakiButton.BackgroundColor3 = Color3.fromRGB(60, 180, 90)
+	else
+		hakiButton.Text = "Haki de armadura: OFF"
+		hakiButton.BackgroundColor3 = Color3.fromRGB(90, 90, 105)
+	end
+end
+
+hakiButton.MouseButton1Click:Connect(function()
+	hakiEnabled = not hakiEnabled
+	Env.__GiftBoxHaki = hakiEnabled
+	refreshHakiButton()
+end)
+
+refreshHakiButton()
+
+-- Toggles de auto V3 / V4
+local function refreshV3Button()
+	if v3Enabled then
+		v3Button.Text = "Auto V3: ON"
+		v3Button.BackgroundColor3 = Color3.fromRGB(60, 180, 90)
+	else
+		v3Button.Text = "Auto V3: OFF"
+		v3Button.BackgroundColor3 = Color3.fromRGB(90, 90, 105)
+	end
+end
+
+v3Button.MouseButton1Click:Connect(function()
+	v3Enabled = not v3Enabled
+	Env.__GiftBoxV3 = v3Enabled
+	refreshV3Button()
+end)
+
+refreshV3Button()
+
+local function refreshV4Button()
+	if v4Enabled then
+		v4Button.Text = "Auto V4: ON"
+		v4Button.BackgroundColor3 = Color3.fromRGB(60, 180, 90)
+	else
+		v4Button.Text = "Auto V4: OFF"
+		v4Button.BackgroundColor3 = Color3.fromRGB(90, 90, 105)
+	end
+end
+
+v4Button.MouseButton1Click:Connect(function()
+	v4Enabled = not v4Enabled
+	Env.__GiftBoxV4 = v4Enabled
+	refreshV4Button()
+end)
+
+refreshV4Button()
+
+-- Auto Storage: guarda las frutas fisicas que traigas (las del
+-- gacha, drops, etc.) con CommF_ "StoreFruit". Solo frutas
+-- fisicas: se reconocen por el EatRemote, tu fruta equipada de
+-- moveset no trae eso y no se toca.
+local storedCount = 0
+
+local function refreshStorageButton()
+	if storageEnabled then
+		storageButton.Text = "Auto Storage: ON (guardadas: " .. storedCount .. ")"
+		storageButton.BackgroundColor3 = Color3.fromRGB(60, 180, 90)
+	else
+		storageButton.Text = "Auto Storage: OFF"
+		storageButton.BackgroundColor3 = Color3.fromRGB(90, 90, 105)
+	end
+end
+
+storageButton.MouseButton1Click:Connect(function()
+	storageEnabled = not storageEnabled
+	Env.__GiftBoxStorage = storageEnabled
+	refreshStorageButton()
+end)
+
+refreshStorageButton()
+
+local function storePhysicalFruits()
+	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+	local commF = remotes and remotes:FindFirstChild("CommF_")
+	if not commF then
+		return
+	end
+	local containers = {
+		LocalPlayer:FindFirstChild("Backpack"),
+		LocalPlayer.Character,
+	}
+	for _, container in ipairs(containers) do
+		if container then
+			for _, item in ipairs(container:GetChildren()) do
+				if item:IsA("Tool") and item:FindFirstChild("EatRemote", true) then
+					local storeName = item:GetAttribute("OriginalName") or item.Name
+					pcall(function()
+						commF:InvokeServer("StoreFruit", storeName, item)
+					end)
+					task.wait(0.3)
+					if not item.Parent then
+						storedCount = storedCount + 1
+						refreshStorageButton()
+					end
+				end
+			end
+		end
+	end
+end
+
+task.spawn(function()
+	while Env.__GiftBoxFastAttackGen == MyGen and gui.Parent do
+		if storageEnabled then
+			storePhysicalFruits()
+		end
+		task.wait(1)
+	end
+end)
+
+-- Auto Gacha Winter26Gacha: Purchase gira (cobra candy), se
+-- espera el resultado de SpinGacha, se guarda la fruta y se
+-- manda el Cleanup de la escena antes del siguiente giro.
+-- Si el Purchase falla o no llega resultado, se queda
+-- esperando y reintenta hasta poder girar. No se recuerda prendido al
+-- re-ejecutar, para que no empiece a gastar solo.
+local GACHA_BOX_NAME = "Winter26Gacha"
+local GACHA_RESULT_TIMEOUT = 12
+local GACHA_COST = 250 -- candy por giro
+
+local gachaEnabled = false
+local gachaSpins = 0
+local gachaLastWin = nil
+local gachaNote = nil
+local gachaResultCount = 0
+local gachaPity = nil -- lo manda el servidor en UpdateHardPity
+local gachaPhase = nil -- texto de cuenta regresiva al siguiente giro
+local gachaCandy = nil -- saldo de candy leido del cliente
+local gachaBusy = false -- viajando/girando: el auto de cajas se pausa
+
+-- Busca el saldo de candy en Data/leaderstats
+local function readCandyBalance()
+	local function scan(container, depth)
+		if not container or depth > 3 then
+			return nil
+		end
+		for _, child in ipairs(container:GetChildren()) do
+			local name = string.lower(child.Name)
+			if string.find(name, "candy", 1, true) and child:IsA("ValueBase")
+				and type(child.Value) == "number" then
+				return child.Value
+			end
+			local found = scan(child, depth + 1)
+			if found then
+				return found
+			end
+		end
+		return nil
+	end
+	return scan(LocalPlayer:FindFirstChild("Data"), 0)
+		or scan(LocalPlayer:FindFirstChild("leaderstats"), 0)
+end
+
+-- Giros en los que cae premio garantizado (skins del panel)
+local GACHA_MILESTONES = { 4, 6, 18, 25, 75, 100, 125, 175 }
+
+local function gachaPityText()
+	if not gachaPity then
+		return "pity: ?"
+	end
+	for _, milestone in ipairs(GACHA_MILESTONES) do
+		if gachaPity < milestone then
+			return "pity " .. gachaPity .. ", faltan " .. (milestone - gachaPity)
+		end
+	end
+	return "pity " .. gachaPity .. ", sin mas premios"
+end
+
+local function refreshGachaButton()
+	local parts = { "Auto Gacha: " .. (gachaEnabled and "ON" or "OFF") }
+	if gachaPhase then
+		table.insert(parts, gachaPhase)
+	end
+	table.insert(parts, "giros " .. gachaSpins)
+	if gachaCandy then
+		table.insert(parts, "candy " .. gachaCandy)
+	end
+	table.insert(parts, gachaPityText())
+	if gachaLastWin then
+		table.insert(parts, "ultimo: " .. gachaLastWin)
+	end
+	if gachaNote then
+		table.insert(parts, gachaNote)
+	end
+	gachaButton.Text = table.concat(parts, " | ")
+	gachaButton.BackgroundColor3 = gachaEnabled
+		and Color3.fromRGB(60, 180, 90)
+		or Color3.fromRGB(90, 90, 105)
+end
+
+gachaButton.MouseButton1Click:Connect(function()
+	gachaEnabled = not gachaEnabled
+	gachaNote = nil
+	if not gachaEnabled then
+		gachaPhase = nil
+	end
+	refreshGachaButton()
+end)
+
+refreshGachaButton()
+
+local gachaNetworkEvent = Net:FindFirstChild("RE/GachaNetworkRE")
+if gachaNetworkEvent then
+	gachaNetworkEvent.OnClientEvent:Connect(function(data)
+		if Env.__GiftBoxFastAttackGen ~= MyGen then
+			return
+		end
+		if type(data) == "table" and data.Context == "UpdateHardPity"
+			and type(data.Value) == "number" then
+			gachaPity = data.Value
+			refreshGachaButton()
+		end
+	end)
+end
+
+local spinResultEvent = Net:FindFirstChild("RE/SpinGacha")
+if spinResultEvent then
+	spinResultEvent.OnClientEvent:Connect(function(data)
+		if Env.__GiftBoxFastAttackGen ~= MyGen then
+			return
+		end
+		gachaResultCount = gachaResultCount + 1
+		if type(data) == "table" and type(data.Winners) == "table" and data.Winners[1] then
+			gachaLastWin = data.Winners[1].DisplayName or data.Winners[1].StorageName
+		end
+	end)
+end
+
+task.spawn(function()
+	local function formatDuration(seconds)
+		seconds = math.max(math.floor(seconds), 0)
+		local hours = math.floor(seconds / 3600)
+		local minutes = math.floor((seconds % 3600) / 60)
+		local secs = seconds % 60
+		if hours > 0 then
+			return string.format("%dh %02dm", hours, minutes)
+		elseif minutes > 0 then
+			return string.format("%dm %02ds", minutes, secs)
+		end
+		return secs .. "s"
+	end
+
+	-- Lee la respuesta del Check/Purchase: si se puede girar,
+	-- cuanto esperar y por que no. Cooldown.TimeEnds es la hora
+	-- (epoch) en que se libera el siguiente giro.
+	local function parseRequirements(info)
+		if type(info) ~= "table" then
+			return true, 0, nil
+		end
+		if type(info.Price) == "table" and type(info.Price.Value) == "number"
+			and info.Price.Value > 0 then
+			GACHA_COST = info.Price.Value
+			if type(info.Price.Current) == "number" then
+				gachaCandy = info.Price.Current
+			end
+		end
+		if info.RequirementsMet then
+			return true, 0, nil
+		end
+		local errorMessage = tostring(info.ErrorMessage or "")
+		local cooldownLeft = 0
+		if type(info.Cooldown) == "table" and type(info.Cooldown.TimeEnds) == "number" then
+			cooldownLeft = info.Cooldown.TimeEnds - os.time()
+		end
+		if string.find(errorMessage, "next to the gacha", 1, true) then
+			local reason = "acercate al gacha"
+			if cooldownLeft > 0 then
+				reason = reason .. " | cooldown " .. formatDuration(cooldownLeft)
+				return false, cooldownLeft, reason, "proximity_cooldown"
+			end
+			return false, 3, reason, "proximity"
+		end
+		if cooldownLeft > 0 then
+			return false, cooldownLeft, "cooldown, falta " .. formatDuration(cooldownLeft), "cooldown"
+		end
+		if type(info.Price) == "table" and info.Price.RequirementMet == false
+			and type(info.Price.Value) == "number" and info.Price.Value > 0 then
+			local missing = info.Price.Value - (info.Price.Current or 0)
+			return false, 5, "faltan " .. missing .. " " .. tostring(info.Price.DisplayName or "candy")
+		end
+		if errorMessage ~= "" then
+			return false, 3, string.sub(errorMessage, 1, 50)
+		end
+		return false, 3, "esperando poder girar"
+	end
+
+	-- Espera con cuenta regresiva en el boton; si lo apagan, sale
+	local function waitRetry(seconds, label)
+		local untilTime = tick() + seconds
+		while gachaEnabled and tick() < untilTime do
+			local left = untilTime - tick()
+			if left > 60 then
+				gachaPhase = label .. " (" .. formatDuration(left) .. ")"
+			else
+				gachaPhase = string.format("%s, reintenta en %.0fs", label, left)
+			end
+			refreshGachaButton()
+			task.wait(0.5)
+		end
+		gachaPhase = nil
+		refreshGachaButton()
+	end
+
+	-- Viaja directo al NPC del gacha y se para pegado a el
+	local function travelToGachaNpc()
+		local npcsFolder = workspace:FindFirstChild("NPCs")
+		local npc = npcsFolder and npcsFolder:FindFirstChild("Blox Fruit Gacha")
+		if not npc then
+			return false
+		end
+		local npcRoot = npc:FindFirstChild("HumanoidRootPart")
+			or npc:FindFirstChildWhichIsA("BasePart")
+		if not npcRoot then
+			return false
+		end
+		local character = LocalPlayer.Character
+		local root = character and character:FindFirstChild("HumanoidRootPart")
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if not root or not humanoid or humanoid.Health <= 0 then
+			return false
+		end
+
+		local npcPos = npcRoot.Position
+		local away = root.Position - npcPos
+		away = Vector3.new(away.X, 0, away.Z)
+		if away.Magnitude < 0.1 then
+			away = Vector3.new(0, 0, 1)
+		end
+		local targetPos = npcPos + away.Unit * 6 + Vector3.new(0, 1, 0)
+
+		gachaBusy = true
+		if Env.__GiftBoxNoclipStart then
+			Env.__GiftBoxNoclipStart()
+		end
+		local deadline = tick() + (targetPos - root.Position).Magnitude / TWEEN_SPEED + 5
+		local arrived = false
+		while gachaEnabled and tick() < deadline
+			and Env.__GiftBoxFastAttackGen == MyGen do
+			if LocalPlayer.Character ~= character or humanoid.Health <= 0 or not root.Parent then
+				break
+			end
+			local delta = targetPos - root.Position
+			local dist = delta.Magnitude
+			gachaPhase = "yendo al gacha (" .. math.floor(dist) .. " studs)"
+			refreshGachaButton()
+			if dist <= 1 then
+				arrived = true
+				break
+			end
+			local dt = RunService.Heartbeat:Wait()
+			local step = math.min(dist, TWEEN_SPEED * dt)
+			local pos = root.Position + delta.Unit * step
+			local lookTarget = Vector3.new(npcPos.X, pos.Y, npcPos.Z)
+			if (lookTarget - pos).Magnitude > 0.1 then
+				root.CFrame = CFrame.lookAt(pos, lookTarget)
+			else
+				root.CFrame = CFrame.new(pos)
+			end
+			root.AssemblyLinearVelocity = Vector3.zero
+			root.AssemblyAngularVelocity = Vector3.zero
+		end
+		if Env.__GiftBoxNoclipStop then
+			Env.__GiftBoxNoclipStop()
+		end
+		if not arrived then
+			gachaBusy = false
+		end
+		return arrived
+	end
+
+	while Env.__GiftBoxFastAttackGen == MyGen and gui.Parent do
+		if not gachaEnabled then
+			gachaBusy = false
+			task.wait(0.5)
+			continue
+		end
+
+		local gachaRF = Net:FindFirstChild("RF/GachaNetworkRF")
+		local sceneRF = Net:FindFirstChild("RF/SceneNetwork")
+		if not gachaRF then
+			waitRetry(3, "esperando remote")
+			continue
+		end
+
+		-- Si se puede leer el candy y no alcanza, esperar
+		-- farmeando en vez de rebotar el Purchase
+		gachaCandy = readCandyBalance()
+		if gachaCandy and gachaCandy < GACHA_COST then
+			waitRetry(5, "faltan " .. (GACHA_COST - gachaCandy) .. " candy")
+			continue
+		end
+
+		-- Antes de girar: hablar con el NPC del gacha y mandar
+		-- el Check, como hace el juego al abrir la ventana.
+		-- Sin esto el Purchase rebota.
+		gachaPhase = "hablando con el NPC..."
+		refreshGachaButton()
+		local npcsFolder = workspace:FindFirstChild("NPCs")
+		local gachaNpc = npcsFolder and npcsFolder:FindFirstChild("Blox Fruit Gacha")
+		local remotesFolder = ReplicatedStorage:FindFirstChild("Remotes")
+		local talkRemote = remotesFolder and remotesFolder:FindFirstChild("OnTalkToNPC")
+		if gachaNpc and talkRemote then
+			pcall(function()
+				talkRemote:FireServer(gachaNpc)
+			end)
+		end
+		local checkOk, checkResult = pcall(function()
+			return gachaRF:InvokeServer({
+				BoxName = GACHA_BOX_NAME,
+				Context = "Check",
+				SpokeNPC = "Blox Fruit Gacha",
+			})
+		end)
+		if checkOk and type(checkResult) == "table" then
+			local canSpin, waitSeconds, reason, kind = parseRequirements(checkResult)
+			if not canSpin then
+				if kind == "proximity" and travelToGachaNpc() then
+					continue
+				end
+				gachaBusy = false
+				waitRetry(waitSeconds, reason)
+				continue
+			end
+		end
+
+		gachaPhase = "girando..."
+		refreshGachaButton()
+		local resultsBefore = gachaResultCount
+		local ok, result, detail = pcall(function()
+			return gachaRF:InvokeServer({
+				Context = "Purchase",
+				BoxName = GACHA_BOX_NAME,
+			})
+		end)
+
+		if not ok or result == false then
+			-- El Purchase devuelve (false, requisitos): de ahi
+			-- sale el motivo y cuanto falta para poder girar
+			local _, waitSeconds, reason, kind = parseRequirements(detail)
+			if kind == "proximity" and travelToGachaNpc() then
+				continue
+			end
+			gachaBusy = false
+			if not reason then
+				reason = "esperando poder girar"
+				waitSeconds = 3
+				if not ok and type(result) == "string" and result ~= "" then
+					reason = reason .. " (" .. string.sub(result, 1, 40) .. ")"
+				end
+			end
+			waitRetry(waitSeconds, reason)
+			continue
+		end
+
+		-- Espera el resultado del giro
+		local deadline = tick() + GACHA_RESULT_TIMEOUT
+		while gachaResultCount == resultsBefore and tick() < deadline do
+			task.wait(0.1)
+		end
+
+		if gachaResultCount == resultsBefore then
+			gachaBusy = false
+			waitRetry(3, "sin resultado, esperando")
+			continue
+		end
+
+		gachaSpins = gachaSpins + 1
+		refreshGachaButton()
+
+		-- Guarda la fruta que salio y limpia la escena, con
+		-- cuenta regresiva al siguiente giro en el boton
+		local nextSpinAt = tick() + 1.5
+		while tick() < nextSpinAt do
+			gachaPhase = string.format("siguiente en %.1fs", nextSpinAt - tick())
+			refreshGachaButton()
+			task.wait(0.1)
+		end
+		storePhysicalFruits()
+		if sceneRF then
+			pcall(function()
+				sceneRF:InvokeServer({ Context = "Cleanup" })
+			end)
+		end
+		gachaPhase = nil
+		gachaBusy = false
+		refreshGachaButton()
+	end
+end)
+
+-- Auto: ir a cada caja pegandole
+local enabled = false
+local generation = 0
+local hits = 0
+local broken = 0
+local npcsKilled = 0
+local boxesLeft = 0
+local folderChildren = 0
+
+local function setStatus(firstLine)
+	local boxesText = "Cajas: " .. boxesLeft
+	if folderChildren > boxesLeft then
+		boxesText = boxesText .. " (en carpeta: " .. folderChildren .. ")"
+	end
+	local fa2Text = EncryptedState.FoundRemote and "FA2 listo" or "FA2 sin remote"
+	status.Text = firstLine
+		.. "\n" .. boxesText
+		.. "\nRotas: " .. broken .. " | NPCs: " .. npcsKilled
+		.. " | Hits: " .. hits .. " | " .. fa2Text
+end
+
+local function fireHit(lid)
+	local ok = pcall(function()
+		if USE_REGISTER_ATTACK then
+			RegisterAttack:FireServer(0)
+		end
+		RegisterHit:FireServer(lid)
+	end)
+	-- Mode 2: el mismo hit por el canal encriptado
+	fireEncryptedHit(lid)
+	if ok then
+		hits = hits + 1
+	end
+end
+
+-- Noclip mientras se mueve (mismo metodo que el de hanexitos):
+-- quita la colision de las partes del personaje y la restaura al
+-- parar, para no caerse del mapa en las esperas
+local noclipConn = nil
+local noclipDescConn = nil
+local noclipChar = nil
+local noclipParts = nil
+local noclipSaved = nil
+
+local function noclipStrip(part, saved)
+	if part:IsA("BasePart") and part.CanCollide then
+		saved[part] = true
+		part.CanCollide = false
+	end
+end
+
+local function noclipRestore(saved)
+	if not saved then
+		return
+	end
+	for part in pairs(saved) do
+		pcall(function()
+			if part.Parent then
+				part.CanCollide = true
+			end
+		end)
+	end
+end
+
+local function noclipBind(char)
+	noclipRestore(noclipSaved)
+	noclipSaved = {}
+	noclipChar = char
+	noclipParts = {}
+	if noclipDescConn then
+		noclipDescConn:Disconnect()
+		noclipDescConn = nil
+	end
+	for _, d in ipairs(char:GetDescendants()) do
+		if d:IsA("BasePart") then
+			noclipParts[#noclipParts + 1] = d
+			noclipStrip(d, noclipSaved)
+		end
+	end
+	noclipDescConn = char.DescendantAdded:Connect(function(d)
+		if d:IsA("BasePart") then
+			noclipParts[#noclipParts + 1] = d
+			noclipStrip(d, noclipSaved)
+		end
+	end)
+end
+
+local function startNoclip()
+	if noclipConn then
+		return
+	end
+	noclipSaved = {}
+	local char = LocalPlayer.Character
+	if char then
+		noclipBind(char)
+	end
+	noclipConn = RunService.Stepped:Connect(function()
+		local current = LocalPlayer.Character
+		if not current then
+			return
+		end
+		if current ~= noclipChar then
+			noclipBind(current)
+			return
+		end
+		local parts = noclipParts
+		for i = #parts, 1, -1 do
+			local part = parts[i]
+			if not part.Parent then
+				parts[i] = parts[#parts]
+				parts[#parts] = nil
+			elseif part.CanCollide then
+				part.CanCollide = false
+			end
+		end
+	end)
+end
+
+local function stopNoclip()
+	if noclipConn then
+		noclipConn:Disconnect()
+		noclipConn = nil
+	end
+	if noclipDescConn then
+		noclipDescConn:Disconnect()
+		noclipDescConn = nil
+	end
+	noclipRestore(noclipSaved)
+	noclipChar = nil
+	noclipParts = nil
+	noclipSaved = nil
+end
+
+Env.__GiftBoxNoclipStop = stopNoclip
+Env.__GiftBoxNoclipStart = startNoclip
+
+-- Viaja directo en linea recta a la caja pegandole al entrar en
+-- rango y se queda pegando hasta que se rompe. Devuelve el
+-- resultado ("broken", "timeout", "dead" o "stopped") y la ultima
+-- posicion de la caja.
+local function travelAndHitInner(character, root, humanoid, box, myGeneration)
+	local entry, lid = box.entry, box.lid
+	local targetPos = lid.Position + Vector3.new(0, STAND_OFFSET_Y, 0)
+
+	local arrived = false
+	local lastHitAt = 0
+	local firstHitAt = nil
+	local lastStatusAt = 0
+	local lidPos = lid.Position
+
+	while enabled and generation == myGeneration and Env.__GiftBoxFastAttackGen == MyGen do
+		if gachaBusy then
+			-- El auto gacha esta usando el personaje: esperar
+			firstHitAt = nil
+			setStatus("Pausado: auto gacha en el NPC")
+			RunService.Heartbeat:Wait()
+			continue
+		end
+		if not isBoxAlive(entry, lid) then
+			return "broken", lidPos
+		end
+		if LocalPlayer.Character ~= character or humanoid.Health <= 0 or not root.Parent then
+			return "dead", lidPos
+		end
+		lidPos = lid.Position
+
+		local dt = RunService.Heartbeat:Wait()
+		if not (enabled and generation == myGeneration and Env.__GiftBoxFastAttackGen == MyGen) then
+			return "stopped", lidPos
+		end
+		if not isBoxAlive(entry, lid) then
+			return "broken", lidPos
+		end
+
+		-- Siempre a TWEEN_SPEED exactos, sin frenar al acercarse
+		local delta = targetPos - root.Position
+		local dist = delta.Magnitude
+		local step = TWEEN_SPEED * dt
+		local pos
+		if dist <= step then
+			pos = targetPos
+			arrived = true
+		else
+			pos = root.Position + delta.Unit * step
+			arrived = false
+		end
+
+		-- Mirar hacia la caja (horizontal, para no voltearse al estar encima)
+		local lookTarget = Vector3.new(lid.Position.X, pos.Y, lid.Position.Z)
+		if (lookTarget - pos).Magnitude > 0.1 then
+			root.CFrame = CFrame.lookAt(pos, lookTarget)
+		else
+			root.CFrame = CFrame.new(pos) * (root.CFrame - root.CFrame.Position)
+		end
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+
+		local now = os.clock()
+		local distToLid = (lid.Position - pos).Magnitude
+		if distToLid <= HIT_RANGE and now - lastHitAt >= HIT_DELAY then
+			lastHitAt = now
+			if not firstHitAt then
+				firstHitAt = now
+			end
+			fireHit(lid)
+		end
+
+		if now - lastStatusAt >= 0.15 then
+			lastStatusAt = now
+			if not arrived then
+				setStatus("Yendo a caja (" .. math.floor(distToLid) .. " studs)")
+			else
+				setStatus("Pegandole a la caja")
+			end
+		end
+
+		if arrived then
+			if not firstHitAt then
+				firstHitAt = now
+			end
+			if now - firstHitAt >= HIT_TIMEOUT then
+				return "timeout", lidPos
+			end
+		end
+	end
+
+	return "stopped", lidPos
+end
+
+-- Con noclip durante todo el viaje y mientras le pega a la caja
+local function travelAndHit(character, root, humanoid, box, myGeneration)
+	startNoclip()
+	local result, lidPos = travelAndHitInner(character, root, humanoid, box, myGeneration)
+	stopNoclip()
+	return result, lidPos
+end
+
+-- Fast attack contra NPC, mismo formato que el de mobs de hanexitos:
+-- RegisterHit(head, {{modelo, root}, ...}) con todos los que esten
+-- en rango en un solo disparo
+local function fireNpcHit(targets, myPos)
+	local hitList = {}
+	local mainHead = nil
+	for _, target in ipairs(targets) do
+		if (target.root.Position - myPos).Magnitude <= HIT_RANGE then
+			table.insert(hitList, { target.model, target.root })
+			if not mainHead then
+				mainHead = target.model:FindFirstChild("Head") or target.root
+			end
+		end
+	end
+	if #hitList == 0 then
+		return
+	end
+
+	local ok = pcall(function()
+		if USE_REGISTER_ATTACK then
+			RegisterAttack:FireServer(0)
+		end
+		RegisterHit:FireServer(mainHead, hitList)
+	end)
+	-- Mode 2: el mismo hit por el canal encriptado
+	fireEncryptedHit(mainHead, hitList)
+	if ok then
+		hits = hits + 1
+	end
+end
+
+-- Mata a los NPC de la lista que salieron de una caja recien rota
+-- (o a los de la lista que anden cerca). centerPos es donde estaba
+-- la caja y waitForSpawn espera a que salgan si todavia no aparece
+-- ninguno. Devuelve "done", "timeout", "dead" o "stopped".
+local function killNpcsInner(centerPos, myGeneration, waitForSpawn)
+	local known = {} -- modelo -> true, NPC de la lista ya identificados
+	local counted = {} -- modelo -> true, ya contado como muerto
+
+	local function addKnown(list)
+		for _, npc in ipairs(list) do
+			known[npc.model] = true
+		end
+	end
+
+	addKnown(collectNpcs(centerPos, NPC_SEARCH_RADIUS))
+
+	if waitForSpawn and next(known) == nil then
+		local waitUntil = os.clock() + NPC_SPAWN_WAIT
+		-- Quedarse quieto donde estaba la caja mientras espera
+		-- (con noclip puesto, si no se pinnea se cae)
+		local _, waitRoot = getCharacter()
+		local waitCFrame = waitRoot and waitRoot.CFrame
+		while enabled and generation == myGeneration and Env.__GiftBoxFastAttackGen == MyGen do
+			if os.clock() >= waitUntil then
+				break
+			end
+			setStatus("Esperando NPC de la caja...")
+			local _, rootNow = getCharacter()
+			if rootNow and waitCFrame then
+				rootNow.CFrame = waitCFrame
+				rootNow.AssemblyLinearVelocity = Vector3.zero
+				rootNow.AssemblyAngularVelocity = Vector3.zero
+			end
+			-- Revisar cada frame para salir en cuanto aparezca
+			RunService.Heartbeat:Wait()
+			addKnown(collectNpcs(centerPos, NPC_SEARCH_RADIUS))
+			if next(known) ~= nil then
+				break
+			end
+		end
+	end
+
+	if next(known) == nil then
+		return "done"
+	end
+
+	local lastHitAt = 0
+	local lastProgressAt = os.clock()
+	local lastStatusAt = 0
+	local lastScanAt = 0
+
+	while enabled and generation == myGeneration and Env.__GiftBoxFastAttackGen == MyGen do
+		if gachaBusy then
+			setStatus("Pausado: auto gacha en el NPC")
+			RunService.Heartbeat:Wait()
+			continue
+		end
+		local character, root, humanoid = getCharacter()
+		if not root then
+			return "dead"
+		end
+		if not hasWeapon(character) then
+			setStatus("Equipa tu arma / estilo")
+			task.wait(0.5)
+		else
+			-- Los de la lista que se acerquen tambien entran
+			-- (escaneo espaciado para no dar tirones)
+			if os.clock() - lastScanAt >= 0.25 then
+				lastScanAt = os.clock()
+				addKnown(collectNpcs(root.Position, NPC_SEARCH_RADIUS))
+			end
+
+			local targets = {}
+			for model in pairs(known) do
+				if isNpcAlive(model) then
+					local npcRoot = model:FindFirstChild("HumanoidRootPart")
+					table.insert(targets, {
+						model = model,
+						root = npcRoot,
+						dist = (npcRoot.Position - root.Position).Magnitude,
+					})
+				elseif not counted[model] then
+					counted[model] = true
+					npcsKilled = npcsKilled + 1
+					lastProgressAt = os.clock()
+				end
+			end
+
+			if #targets == 0 then
+				return "done"
+			end
+
+			if os.clock() - lastProgressAt >= NPC_TIMEOUT then
+				-- No mueren: saltarlos un rato para no quedarse trabado
+				for _, target in ipairs(targets) do
+					npcSkippedUntil[target.model] = os.clock() + 60
+				end
+				setStatus("Esos NPC no mueren, siguiente caja")
+				return "timeout"
+			end
+
+			table.sort(targets, function(a, b)
+				return a.dist < b.dist
+			end)
+			local nearest = targets[1]
+
+			local dt = RunService.Heartbeat:Wait()
+			if not (enabled and generation == myGeneration and Env.__GiftBoxFastAttackGen == MyGen) then
+				return "stopped"
+			end
+			if LocalPlayer.Character ~= character or humanoid.Health <= 0 or not root.Parent then
+				return "dead"
+			end
+			if not isNpcAlive(nearest.model) then
+				-- Murio en este frame, el siguiente ciclo lo cuenta
+			else
+				-- Seguir al NPC mas cercano, flotando encima de el
+				local desired = nearest.root.Position + Vector3.new(0, NPC_HOVER_Y, 0)
+				local delta = desired - root.Position
+				local step = math.min(delta.Magnitude, TWEEN_SPEED * dt)
+				local pos = root.Position
+				if delta.Magnitude > 0.01 then
+					pos = pos + delta.Unit * step
+				end
+				local lookTarget = Vector3.new(nearest.root.Position.X, pos.Y, nearest.root.Position.Z)
+				if (lookTarget - pos).Magnitude > 0.1 then
+					root.CFrame = CFrame.lookAt(pos, lookTarget)
+				else
+					root.CFrame = CFrame.new(pos) * (root.CFrame - root.CFrame.Position)
+				end
+				root.AssemblyLinearVelocity = Vector3.zero
+				root.AssemblyAngularVelocity = Vector3.zero
+
+				local now = os.clock()
+				if now - lastHitAt >= HIT_DELAY then
+					lastHitAt = now
+					fireNpcHit(targets, root.Position)
+				end
+
+				if now - lastStatusAt >= 0.15 then
+					lastStatusAt = now
+					local npcHumanoid = nearest.model:FindFirstChildOfClass("Humanoid")
+					local hp = npcHumanoid and math.max(math.floor(npcHumanoid.Health), 0) or 0
+					setStatus("Matando " .. nearest.model.Name
+						.. " (HP " .. hp .. ", quedan " .. #targets .. ")")
+				end
+			end
+		end
+	end
+
+	return "stopped"
+end
+
+-- Con noclip mientras espera y mata a los NPC
+local function killNpcs(centerPos, myGeneration, waitForSpawn)
+	startNoclip()
+	local result = killNpcsInner(centerPos, myGeneration, waitForSpawn)
+	stopNoclip()
+	return result
+end
+
+-- La tool elegida, este equipada o en la mochila
+local function findWeaponTool()
+	if not selectedWeaponName then
+		return nil
+	end
+	local character = LocalPlayer.Character
+	local tool = character and character:FindFirstChild(selectedWeaponName)
+	if tool and tool:IsA("Tool") then
+		return tool
+	end
+	local backpack = LocalPlayer:FindFirstChild("Backpack")
+	tool = backpack and backpack:FindFirstChild(selectedWeaponName)
+	if tool and tool:IsA("Tool") then
+		return tool
+	end
+	return nil
+end
+
+local commF = nil
+local commE = nil
+local lastBusoAt = 0
+local lastV3At = 0
+local lastV4At = 0
+
+-- Mantiene el arma elegida equipada, el Buso prendido y la V3/V4
+-- activas, con los mismos metodos que el Auto Haki/V3/V4 de
+-- hanexitos
+local function ensureLoadout()
+	local character, root, humanoid = getCharacter()
+	if not root then
+		return
+	end
+
+	if selectedWeaponName then
+		local tool = findWeaponTool()
+		if tool and tool.Parent ~= character then
+			pcall(function()
+				humanoid:EquipTool(tool)
+			end)
+		end
+	end
+
+	if hakiEnabled and not character:FindFirstChild("HasBuso") then
+		local now = os.clock()
+		if now - lastBusoAt >= 2 then
+			lastBusoAt = now
+			if not commF then
+				local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+				commF = remotes and remotes:FindFirstChild("CommF_")
+			end
+			if commF then
+				pcall(function()
+					commF:InvokeServer("Buso")
+				end)
+			end
+		end
+	end
+
+	-- Auto V3: CommE "ActivateAbility" cada 2s, como en hanexitos
+	if v3Enabled and os.clock() - lastV3At >= 2 then
+		lastV3At = os.clock()
+		if not commE or not commE.Parent then
+			local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+			commE = remotes and remotes:FindFirstChild("CommE")
+		end
+		if commE then
+			pcall(function()
+				commE:FireServer("ActivateAbility")
+			end)
+		end
+	end
+
+	-- Auto V4: si la energia de raza esta llena y no estas
+	-- transformado, Awakening.RemoteFunction(true), como en hanexitos
+	if v4Enabled and os.clock() - lastV4At >= 1 then
+		lastV4At = os.clock()
+		local energy = character:FindFirstChild("RaceEnergy")
+		local transformed = character:FindFirstChild("RaceTransformed")
+		if energy and energy.Value >= 1 and transformed and not transformed.Value then
+			local backpack = LocalPlayer:FindFirstChild("Backpack")
+			local awakening = (backpack and backpack:FindFirstChild("Awakening"))
+				or character:FindFirstChild("Awakening")
+			if awakening and awakening:FindFirstChild("RemoteFunction") then
+				pcall(function()
+					awakening.RemoteFunction:InvokeServer(true)
+				end)
+			end
+		end
+	end
+end
+
+local function runLoadout(myGeneration)
+	while enabled and generation == myGeneration and Env.__GiftBoxFastAttackGen == MyGen do
+		ensureLoadout()
+		task.wait(0.5)
+	end
+end
+
+local function runAuto(myGeneration)
+	while enabled and generation == myGeneration and Env.__GiftBoxFastAttackGen == MyGen do
+		if gachaBusy then
+			setStatus("Pausado: auto gacha en el NPC")
+			task.wait(0.5)
+			continue
+		end
+		local character, root, humanoid = getCharacter()
+		if not root then
+			setStatus("Esperando personaje...")
+			task.wait(0.5)
+		else
+			-- Escanear cajas siempre, aunque este pausado por el arma,
+			-- para que el conteo del status nunca mienta
+			local boxes, folderExists, totalChildren = collectBoxes(root.Position)
+			boxesLeft = #boxes
+			folderChildren = totalChildren
+
+			if selectedWeaponName and not findWeaponTool() then
+				setStatus("No esta en tu mochila: " .. selectedWeaponName)
+				task.wait(0.5)
+			elseif not hasWeapon(character) then
+				setStatus("Equipa tu arma / estilo")
+				task.wait(0.5)
+			elseif #collectNpcs(root.Position, NPC_SEARCH_RADIUS) > 0 then
+				-- NPC de la lista cerca (quedaron de otra caja o te siguen):
+				-- matarlos antes de ir por la siguiente caja
+				killNpcs(root.Position, myGeneration, false)
+			elseif not folderExists then
+				setStatus("No existe ChristmasGiftBoxes")
+				task.wait(1)
+			elseif #boxes == 0 then
+				if totalChildren > 0 then
+					setStatus("Hay " .. totalChildren .. " en la carpeta pero sin RibbonLid")
+				else
+					setStatus("Sin cajas, esperando...")
+				end
+				task.wait(1)
+			else
+				local box = boxes[1]
+				local result, boxPos = travelAndHit(character, root, humanoid, box, myGeneration)
+				if result == "broken" then
+					broken = broken + 1
+					skippedUntil[box.entry] = nil
+					-- Matar a los NPC que salieron antes de seguir
+					killNpcs(boxPos, myGeneration, true)
+				elseif result == "timeout" then
+					-- No se rompio: saltarla un rato para no quedarse trabado
+					skippedUntil[box.entry] = os.clock() + SKIP_TIME
+					setStatus("Esa caja no se rompio, siguiente")
+				end
+			end
+		end
+	end
+end
+
+local function setToggleVisual()
+	if enabled then
+		toggleButton.Text = "Auto Gift Boxes: ON"
+		toggleButton.BackgroundColor3 = Color3.fromRGB(60, 180, 90)
+	else
+		toggleButton.Text = "Auto Gift Boxes: OFF"
+		toggleButton.BackgroundColor3 = Color3.fromRGB(90, 90, 105)
+	end
+end
+
+toggleButton.MouseButton1Click:Connect(function()
+	enabled = not enabled
+	generation = generation + 1
+	setToggleVisual()
+
+	if enabled then
+		task.spawn(runAuto, generation)
+		task.spawn(runLoadout, generation)
+	else
+		stopNoclip()
+		setStatus("Apagado")
+	end
+end)
+
+closeButton.MouseButton1Click:Connect(function()
+	enabled = false
+	generation = generation + 1
+	stopNoclip()
+	gui:Destroy()
+end)
+
+setStatus("Listo")
